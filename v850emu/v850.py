@@ -36,7 +36,7 @@ for fn, args, res in [("v850_free", [C.c_void_p], None), ("v850_sizeof_state", [
                       ("v850_set_cb", [C.c_void_p, CB, C.c_void_p], None),
                       ("v850_add_mmio", [C.c_void_p, C.c_uint32, C.c_uint32, C.c_void_p, C.c_void_p], C.c_int),
                       ("v850_set_dma", [C.c_void_p, C.c_uint32, C.c_uint32], None),
-                      ("v850_set_slow", [C.c_void_p, C.c_uint32], None), ("v850_sp_track", [C.c_void_p, C.c_int], None),
+                      ("v850_set_slow", [C.c_void_p, C.c_uint32], None), ("v850_set_xbanks", [C.c_void_p, C.c_int], None), ("v850_eh", [C.c_void_p, C.c_int], C.c_uint32), ("v850_sp_track", [C.c_void_p, C.c_int], None),
                       ("v850_sp_min", [C.c_void_p], C.c_uint32), ("v850_samp_n", [C.c_void_p], C.c_uint32),
                       ("v850_sampler", [C.c_void_p, C.c_uint64, C.POINTER(C.c_uint32), C.c_uint32], None),
                       ("v850_isr_depth", [C.c_void_p], C.c_int),
@@ -94,6 +94,12 @@ class CPU:
         """CPU slowdown: every instruction costs (1 + frac) x its cycles; timers keep the real clock"""
         _l.v850_set_slow(self._p, int(round(frac * 1024)))
     def sp_track(self, on=True): _l.v850_sp_track(self._p, int(on))
+    def set_xbanks(self, on=True):
+        """opt-in: storage for system-register banks other than 0/0x10/0x11 (V850E2M Px4 images). Off keeps old behaviour."""
+        _l.v850_set_xbanks(self._p, int(on))
+    def eh(self):
+        """(EH_BASE, EH_CFG, SW_BASE, SW_CFG) exception-handler switching state"""
+        return tuple(_l.v850_eh(self._p, i) for i in range(4))
     def sp_min(self): return _l.v850_sp_min(self._p)
     def sampler(self, period, cap=4_000_000):
         self._samp = (C.c_uint32 * (2 * cap))(); _l.v850_sampler(self._p, period, self._samp, cap)

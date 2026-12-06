@@ -19,6 +19,7 @@ CAN / sensor logs that you supply, and lets you check a modified build against i
 | `tools/suite.py` | one-command regression (boot, replays + fault monitor, stress, A/B, golden, negative tests). |
 | `tools/ab.py`, `faultmon.py`, `stress.py`, `golden.py`, `faultneg.py`, `run_m4.py`, `probe.py` | the individual tools. |
 | `tools/flash_emu.py` | emulated reflash through the controller's own bootloader (UDS), incl. interrupted-flash recovery. Needs your own crypto module (below). |
+| `tva/` | separate model of a **V850E2/Px4** (V850E2M) EPS controller: cold boot, drive replay, motor model, closed-loop plant + fit, A/B harness. See `tva/README.md`. |
 | `tests/test_smoke.py` | smoke test, **no firmware needed**. |
 | `examples/` | env template, replay-log generator (synthetic), crypto-module template. |
 

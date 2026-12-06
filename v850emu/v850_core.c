@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <math.h>
 
 typedef uint32_t u32; typedef int32_t s32; typedef uint64_t u64; typedef int64_t s64;
 typedef uint16_t u16; typedef int16_t s16; typedef uint8_t u8;
@@ -76,6 +77,9 @@ typedef struct {
     /* exception handler address switching (V850E2S manual 2.4, banks EHSW0 0x10 / EHSW1 0x11; 2026-11-24 for the boot
        loader, which moves its vectors to RAM 0xFEDFC000): handler = eh_base + offset; eh_cfg bit0 RINT = all INTn -> INT0 */
     u32 sw_ctl, sw_cfg, sw_base, eh_cfg, eh_base;
+    /* opt-in (TVA, v850_set_xbanks): storage for system-register banks other than 0 / 0x10 / 0x11 (BSEL = group<<8 |
+       bank; e.g. 0x1001 = processor protection). Off = old behaviour (those accesses hit the main bank). */
+    int xbanks_on, xbank_n; u32 xbank_sel[16]; u32 xbank[16][28];
 } CPU;
 
 #define S (c->s)
@@ -94,6 +98,34 @@ static Region *find(CPU *c, u32 a, int n) {
 }
 void v850_dma_transfer(CPU *c, int ch);
 static u32 rd(CPU *c, u32 a, int n);
+/* ---- V850E2M FPU (TVA). Encodings + operand order from Ghidra V850 Float.sinc; FPSR = sr6 (CC7..0 = bits 31..24,
+   RM = bits 19:18: 0 nearest, 1 zero, 2 +inf, 3 -inf). Arithmetic uses host IEEE single/double with round-to-nearest;
+   a non-zero RM is honoured by the float->int conversions (CVTF) only. Doubles: even register = low word. */
+static float f_of(u32 v) { float f; memcpy(&f, &v, 4); return f; }
+static u32 u_of(float f) { u32 v; memcpy(&v, &f, 4); return v; }
+static double d_of(u32 lo, u32 hi) { u64 v = ((u64)hi << 32) | lo; double d; memcpy(&d, &v, 8); return d; }
+static u64 ud_of(double d) { u64 v; memcpy(&v, &d, 8); return v; }
+static double rnd(double x, int mode) {          /* 0 nearest-even, 1 trunc, 2 ceil, 3 floor */
+    switch (mode) { case 1: return trunc(x); case 2: return ceil(x); case 3: return floor(x); default: return nearbyint(x); }
+}
+static u32 f2w(double x, int mode, int uns) {
+    if (isnan(x)) return uns ? 0xFFFFFFFFu : 0x7FFFFFFFu;
+    x = rnd(x, mode);
+    if (uns) { if (x <= 0) return 0; if (x >= 4294967295.0) return 0xFFFFFFFFu; return (u32)x; }
+    if (x >= 2147483647.0) return 0x7FFFFFFFu; if (x <= -2147483648.0) return 0x80000000u; return (u32)(s32)x;
+}
+static u64 f2l(double x, int mode, int uns) {
+    if (isnan(x)) return uns ? ~0ull : 0x7FFFFFFFFFFFFFFFull;
+    x = rnd(x, mode);
+    if (uns) { if (x <= 0) return 0; if (x >= 18446744073709551615.0) return ~0ull; return (u64)x; }
+    if (x >= 9223372036854775807.0) return 0x7FFFFFFFFFFFFFFFull; if (x <= -9223372036854775808.0) return 0x8000000000000000ull;
+    return (u64)(s64)x;
+}
+static u32 *xbank(CPU *c, u32 sel) {
+    for (int i = 0; i < c->xbank_n; i++) if (c->xbank_sel[i] == sel) return c->xbank[i];
+    if (c->xbank_n >= 16) return 0;
+    c->xbank_sel[c->xbank_n] = sel; return c->xbank[c->xbank_n++];
+}
 static void wm(CPU *c, u32 a, int n, u32 v);
 static void ci_icwrite(CPU *c, u32 a, int n, u32 v, u8 *p);
 static void ci_imrwrite(CPU *c, u32 a, int n, u32 v, u8 *p);
@@ -493,11 +525,19 @@ static void step_inner(CPU *c) {
                 else if (id == 1) c->sw_cfg = v & 1;
                 else if (id == 3) c->sw_base = v & ~0x1FFFu;
                 S.cycles += 2; break; }
+            if (c->xbanks_on && S.sr[SR_BSEL] == 0x2000 && id >= 6 && id <= 10) { S.sr[id] = v; break; }  /* FPU bank: FPSR.. */
+            if (c->xbanks_on && id < 28 && S.sr[SR_BSEL] && S.sr[SR_BSEL] != 0x10 && S.sr[SR_BSEL] != 0x11) {
+                u32 *b = xbank(c, S.sr[SR_BSEL]); if (b) b[id] = v; S.cycles += 2; break; }
             if (id < 28 && S.sr[SR_BSEL] == 0x11) {                   /* EHSW1: EH_CFG / EH_BASE (EH_RESET read-only) */
                 if (id == 1) c->eh_cfg = v & 1; else if (id == 3) c->eh_base = v & ~0x1FFFu;
                 S.cycles += 2; break; }
             S.sr[id] = v; S.cycles += 2; break; }
         case 0x040:                                                   /* STSR regID(RRRRR), reg2(rrrrr) */
+            if (c->xbanks_on && S.sr[SR_BSEL] == 0x2000 && r1 >= 6 && r1 <= 10) { wr(c, r2, S.sr[r1]); break; }
+            if (c->xbanks_on && r1 < 28 && S.sr[SR_BSEL] && S.sr[SR_BSEL] != 0x10 && S.sr[SR_BSEL] != 0x11) {
+                u32 *b = xbank(c, S.sr[SR_BSEL]);
+                /* 0x1001 reg 1 = MPC (protection command): self-clearing after the command executes */
+                wr(c, r2, (!b || (S.sr[SR_BSEL] == 0x1001 && r1 == 1)) ? 0 : b[r1]); break; }
             if (r1 < 28 && S.sr[SR_BSEL] == 0x10) { wr(c, r2, r1 == 1 ? c->sw_cfg : r1 == 3 ? c->sw_base : 0); break; }
             if (r1 < 28 && S.sr[SR_BSEL] == 0x11) { wr(c, r2, r1 == 1 ? c->eh_cfg : r1 == 3 ? c->eh_base : 0); break; }
             wr(c, r2, S.sr[r1]); break;
@@ -529,6 +569,12 @@ static void step_inner(CPU *c) {
         case 0x160:
             if (r2 == 0 && r1 == 0) { PSW |= PSW_ID; break; }         /* DI */
             if (r2 == 0x10 && r1 == 0) { PSW &= ~PSW_ID; break; }     /* EI */
+            if (r2 == 0x1A) {                                         /* SYSCALL vector8 (V850E2M; TVA OS) */
+                u32 v = (r1 & 0x1F) | (((u32)h2 >> 11) & 7) << 5, size = S.sr[SR_SCCFG] & 0xFF, base = S.sr[SR_SCBP];
+                S.sr[SR_EIPC] = npc; S.sr[SR_EIPSW] = PSW; S.sr[SR_EIIC] = 0x8000 + v;
+                S.sr[SR_ECR] = (S.sr[SR_ECR] & 0xFFFF0000u) | (0x8000 + v);
+                PSW |= PSW_EP | PSW_ID;
+                npc = base + rd(c, base + ((v <= size ? v : 0) << 2), 4); S.cycles += 5; break; }
             illegal(c, pc, h1, h2, "syscall"); return;
         case 0x200: { u32 v = (R(r2) << 1) | (u32)cond(c, r1 & 15); wr(c, r2, v); break; }               /* SASF */
         case 0x220: case 0x222: {                                     /* MUL / MULU reg1, reg2, reg3 */
@@ -544,6 +590,86 @@ static void step_inner(CPU *c) {
             zs(c, q); wr(c, r2, q); wr(c, r3, m);                     /* reg2==reg3 -> remainder (manual) */
             S.cycles += 34; break; }
         default:
+            if ((x & 0x701) == 0x500) {                               /* MADDF/MSUBF/NMADDF/NMSUBF.S reg1,reg2,reg3,reg4 */
+                u32 r4 = (((u32)h2 >> 1) & 15) * 2 + (((u32)h2 >> 7) & 1);  /* reg4 = h2[4:1]*2 + h2[7] (Float.sinc) */
+                float a = f_of(R(r2)), b = f_of(R(r1)), d = f_of(R(r3)), m = a * b, v;   /* unfused (OPEN: E2M rounding) */
+                switch ((h2 >> 5) & 3) { case 0: v = m + d; break; case 1: v = m - d; break; case 2: v = -(m + d); break; default: v = -(m - d); }
+                wr(c, r4, u_of(v)); S.cycles += 1; break;
+            }
+            if ((x & 0x780) == 0x400 || (x & 0x7F8) == 0x4E0) {      /* V850E2M FPU (single/double) */
+                u32 *fpsr = &S.sr[6]; int sub = x & 0x1F, dbl;
+                #define DR(r) d_of(R((r) & 30), R(((r) & 30) | 1))
+                #define DW(r, v) do { u64 _t = ud_of(v); wr(c, (r) & 30, (u32)_t); wr(c, ((r) & 30) | 1, (u32)(_t >> 32)); } while (0)
+                #define LR(r) (((u64)R(((r) & 30) | 1) << 32) | R((r) & 30))
+                #define LW(r, v) do { u64 _t = (v); wr(c, (r) & 30, (u32)_t); wr(c, ((r) & 30) | 1, (u32)(_t >> 32)); } while (0)
+                int rm = (*fpsr >> 18) & 3, md = rm == 0 ? 0 : rm == 1 ? 1 : rm == 2 ? 2 : 3;
+                S.cycles += 1;
+                if ((x & 0x7F8) == 0x4E0) {                           /* FMAF/FMSF/FNMAF/FNMSF.S: reg3 = +-(reg2*reg1 +- reg3) */
+                    float a = f_of(R(r2)), b = f_of(R(r1)), d = f_of(R(r3)), v;
+                    switch ((x >> 1) & 3) { case 0: v = fmaf(a, b, d); break; case 1: v = fmaf(a, b, -d); break;
+                                            case 2: v = -fmaf(a, b, d); break; default: v = -fmaf(a, b, -d); }
+                    wr(c, r3, u_of(v)); break; }
+                switch (x & 0x7E0) {
+                case 0x400: {                                         /* CMOVF.S/.D, TRFSR */
+                    u32 cc = (*fpsr >> (24 + ((h2 >> 1) & 7))) & 1;
+                    if (h1 == 0x07E0 && r3 == 0 && !(x & 0x10)) { setf(c, PSW_Z, cc); break; }
+                    if (x & 0x10) { if (cc) { wr(c, r3 & 30, R(r1 & 30)); wr(c, (r3 & 30) | 1, R((r1 & 30) | 1)); }
+                                    else { wr(c, r3 & 30, R(r2 & 30)); wr(c, (r3 & 30) | 1, R((r2 & 30) | 1)); } }
+                    else wr(c, r3, cc ? R(r1) : R(r2));
+                    break; }
+                case 0x420: {                                         /* CMPF.S/.D fcond, reg2, reg1, cc */
+                    int fc = (h2 >> 11) & 15; double a, b;
+                    if (x & 0x10) { a = DR(r2); b = DR(r1); } else { a = f_of(R(r2)); b = f_of(R(r1)); }
+                    int un = isnan(a) || isnan(b);
+                    u32 bit = ((fc & 1) && un) || ((fc & 2) && !un && a == b) || ((fc & 4) && !un && a < b);
+                    u32 m = 1u << (24 + ((h2 >> 1) & 7)); *fpsr = (*fpsr & ~m) | (bit ? m : 0); break; }
+                case 0x440: {                                         /* unary / conversions, op by (sub, reg1 field) */
+                    int k = r1 & 15, uns = (r1 >> 4) & 1, mode = k == 4 ? md : k;   /* 1 trunc 2 ceil 3 floor 4 cvt */
+                    switch (sub) {
+                    case 0x00: wr(c, r3, f2w(f_of(R(r2)), mode, uns)); break;                       /* .S -> W/UW */
+                    case 0x02: if (k == 0) { float v = uns ? (float)R(r2) : (float)(s32)R(r2); wr(c, r3, u_of(v)); }
+                               else { float v = uns ? (float)LR(r2) : (float)(s64)LR(r2); wr(c, r3, u_of(v)); } break; /* W/L -> S */
+                    case 0x04: LW(r3, f2l(f_of(R(r2)), mode, uns)); break;                          /* .S -> L/UL */
+                    case 0x08: wr(c, r3, k == 0 ? R(r2) & 0x7FFFFFFFu : R(r2) ^ 0x80000000u); break; /* ABSF/NEGF.S */
+                    case 0x0E: { float a = f_of(R(r2)), v = k == 0 ? sqrtf(a) : k == 1 ? 1.0f / a : 1.0f / sqrtf(a);
+                                 wr(c, r3, u_of(v)); S.cycles += 12; break; }                        /* SQRTF/RECIPF/RSQRTF.S */
+                    case 0x10: wr(c, r3, f2w(DR(r2), mode, uns)); break;                            /* .D -> W/UW */
+                    case 0x12: if (k == 0) DW(r3, uns ? (double)R(r2) : (double)(s32)R(r2));        /* W -> D */
+                               else if (k == 1) DW(r3, uns ? (double)LR(r2) : (double)(s64)LR(r2)); /* L -> D */
+                               else if (k == 2) DW(r3, (double)f_of(R(r2)));                        /* S -> D */
+                               else wr(c, r3, u_of((float)DR(r2)));                                 /* D -> S */
+                               break;
+                    case 0x14: LW(r3, f2l(DR(r2), mode, uns)); break;                               /* .D -> L/UL */
+                    case 0x18: { u32 hi = R((r2 & 30) | 1); wr(c, r3 & 30, R(r2 & 30));
+                                 wr(c, (r3 & 30) | 1, k == 0 ? hi & 0x7FFFFFFFu : hi ^ 0x80000000u); break; } /* ABSF/NEGF.D */
+                    case 0x1E: { double a = DR(r2); DW(r3, k == 0 ? sqrt(a) : k == 1 ? 1.0 / a : 1.0 / sqrt(a)); S.cycles += 20; break; }
+                    default: goto fpu_bad;
+                    }
+                    break; }
+                case 0x460: {                                         /* ADDF/SUBF/MULF/MAXF/MINF/DIVF .S/.D: reg3 = reg2 op reg1 */
+                    dbl = (sub & 0x10) != 0; int op = sub & 0xF;
+                    if (!dbl) { float a = f_of(R(r2)), b = f_of(R(r1)), v;
+                        switch (op) { case 0: v = a + b; break; case 2: v = a - b; break; case 4: v = a * b; break;
+                                      case 8: v = (isnan(a) || isnan(b)) ? NAN : fmaxf(a, b); break;
+                                      case 0xA: v = (isnan(a) || isnan(b)) ? NAN : fminf(a, b); break;
+                                      case 0xE: v = a / b; S.cycles += 12; break; default: goto fpu_bad; }
+                        wr(c, r3, u_of(v)); }
+                    else { double a = DR(r2), b = DR(r1), v;
+                        switch (op) { case 0: v = a + b; break; case 2: v = a - b; break; case 4: v = a * b; break;
+                                      case 8: v = (isnan(a) || isnan(b)) ? NAN : fmax(a, b); break;
+                                      case 0xA: v = (isnan(a) || isnan(b)) ? NAN : fmin(a, b); break;
+                                      case 0xE: v = a / b; S.cycles += 25; break; default: goto fpu_bad; }
+                        DW(r3, v); }
+                    break; }
+                default: fpu_bad:
+                    S.status = ST_UNIMPL; S.fault_pc = pc; snprintf(S.msg, sizeof S.msg, "unimpl fpu %04x %04x @%08x", h1, h2, pc); return;
+                }
+                #undef DR
+                #undef DW
+                #undef LR
+                #undef LW
+                break;
+            }
             if ((x & 0x7c0) == 0x240) {                               /* MUL/MULU imm9, reg2, reg3 */
                 u32 imm9 = (((h2 >> 2) & 0xf) << 5) | r1; int uns = (h2 >> 1) & 1;
                 u64 p = uns ? (u64)R(r2) * (u64)imm9 : (u64)((s64)(s32)R(r2) * (s64)(s32)sext(imm9, 9));
@@ -580,6 +706,8 @@ int v850_add_region(CPU *c, u32 base, u32 size, void *p, int ro) {
     if (c->nreg >= 16) return -1; c->reg[c->nreg++] = (Region){ base, size, p, ro, 0 }; return c->nreg; }
 int v850_add_mmio(CPU *c, u32 base, u32 size, void *p, void *trap) {
     if (c->nreg >= 16) return -1; c->reg[c->nreg++] = (Region){ base, size, p, 0, trap }; return c->nreg; }
+void v850_set_xbanks(CPU *c, int on) { c->xbanks_on = on; }
+u32 v850_eh(CPU *c, int which) { return which == 0 ? c->eh_base : which == 1 ? c->eh_cfg : which == 2 ? c->sw_base : c->sw_cfg; }
 void v850_set_slow(CPU *c, u32 num) { c->slow_num = num; c->slow_acc = 0; }
 void v850_sp_track(CPU *c, int on) { c->sp_track = on; c->sp_min = 0xFFFFFFFFu; }
 u32 v850_sp_min(CPU *c) { return c->sp_min; }
