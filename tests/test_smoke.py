@@ -44,6 +44,27 @@ def test_missing_firmware_gives_clear_error():
         raise AssertionError("expected SystemExit")
 
 
+def _xii(op, a):
+    """run one format-XII op (reg2 = r10 -> reg3 = r11) on value a; returns (r11, CY, Z, S, OV)"""
+    h1, h2 = (10 << 11) | 0x7E0, (11 << 11) | op
+    c = v850.CPU(strict=True)
+    c.add_region(0, bytes([h1 & 0xFF, h1 >> 8, h2 & 0xFF, h2 >> 8]) + b"\0" * 60, readonly=True)
+    c.add_region(0xFEDE0000, b"", size=0x1000)
+    c.s.pc = 0; c.s.r[10] = a; c.step()
+    psw = c.psw
+    return c.s.r[11], psw >> 3 & 1, psw & 1, psw >> 1 & 1, psw >> 2 & 1
+
+
+def test_bsw_bsh_hsw():
+    assert _xii(0x340, 0x12345678) == (0x78563412, 0, 0, 0, 0)       # BSW
+    assert _xii(0x342, 0x12345678) == (0x34127856, 0, 0, 0, 0)       # BSH
+    assert _xii(0x344, 0x12345678) == (0x56781234, 0, 0, 0, 0)       # HSW
+    assert _xii(0x340, 0x00FF00FF)[:3] == (0xFF00FF00, 1, 0)          # zero byte -> CY
+    assert _xii(0x342, 0x123400FF)[:3] == (0x3412FF00, 1, 0)          # BSH: zero byte in the low halfword -> CY
+    assert _xii(0x342, 0xFFFF0000)[:3] == (0xFFFF0000, 1, 1)          # BSH: Z/CY from the low halfword only
+    assert _xii(0x344, 0x00008000)[:4] == (0x80000000, 1, 0, 1) # zero halfword -> CY, S = MSB
+
+
 if __name__ == "__main__":
     for n, f in sorted(globals().items()):
         if n.startswith("test_"): f(); print("ok", n)

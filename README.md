@@ -20,6 +20,7 @@ CAN / sensor logs that you supply, and lets you check a modified build against i
 | `tools/ab.py`, `faultmon.py`, `stress.py`, `golden.py`, `faultneg.py`, `run_m4.py`, `probe.py` | the individual tools. |
 | `tools/flash_emu.py` | emulated reflash through the controller's own bootloader (UDS), incl. interrupted-flash recovery. Needs your own crypto module (below). |
 | `accord9g/` | separate model of the 9th-gen Accord EPS controller (µPD70F3413, V850ES/FG2): boot-on-loader composite, board peripherals, LKAS serial link, K-line data-list reader, steering plant. See `accord9g/README.md`. |
+| `crv2016/` | the 2015-16 CR-V EPS application (same board family) run natively on the `accord9g/` board model, with a DMA controller model. See `crv2016/README.md`. |
 | `tests/test_smoke.py` | smoke test, **no firmware needed**. |
 | `examples/` | env template, replay-log generator (synthetic), crypto-module template. |
 

@@ -551,6 +551,15 @@ static void step_inner(CPU *c) {
             }
             if ((x & 0x7e1) == 0x300) { wr(c, r3, cond(c, (h2 >> 1) & 15) ? sext(r1, 5) : R(r2)); break; }  /* CMOV imm5 */
             if ((x & 0x7e1) == 0x320) { wr(c, r3, cond(c, (h2 >> 1) & 15) ? R(r1) : R(r2)); break; }        /* CMOV reg */
+            if (r1 == 0 && (x == 0x340 || x == 0x342 || x == 0x344)) {        /* BSW / BSH / HSW reg2, reg3 (V850ES arch; used by a CPU self-test) */
+                u32 a = R(r2), r;
+                if (x == 0x340) { r = (a >> 24) | ((a >> 8) & 0xff00) | ((a << 8) & 0xff0000) | (a << 24);
+                    setf(c, PSW_CY, !(r & 0xff) || !(r & 0xff00) || !(r & 0xff0000) || !(r & 0xff000000)); setf(c, PSW_Z, r == 0); }
+                else if (x == 0x342) { r = ((a >> 8) & 0x00ff00ff) | ((a << 8) & 0xff00ff00);
+                    setf(c, PSW_CY, !(r & 0xff) || !(r & 0xff00)); setf(c, PSW_Z, (r & 0xffff) == 0); }
+                else { r = (a >> 16) | (a << 16); setf(c, PSW_CY, !(r & 0xffff) || !(r & 0xffff0000)); setf(c, PSW_Z, r == 0); }
+                setf(c, PSW_OV, 0); setf(c, PSW_S, r >> 31); wr(c, r3, r); break;
+            }
             if (x == 0x39A) { wr(c, r3, sat_sub(c, R(r2), R(r1))); break; }                                  /* SATSUB 3op */
             if (x == 0x3BA) { wr(c, r3, sat_add(c, R(r2), R(r1))); break; }                                  /* SATADD 3op */
             if ((x & 0x7e1) == 0x380) { u32 b = (u32)cond(c, (h2 >> 1) & 15);                                /* SBF */
