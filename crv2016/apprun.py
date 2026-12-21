@@ -181,14 +181,30 @@ class MotorCurrent(Motor):
     ASSUMPTIONS, not verified on a car: 0.01 A per firmware count on both conversions; R = 20 mOhm; which phase each
     sense sees (CRV_CUR_MAP, duty index per channel) and its polarity (CRV_CUR_SIGN)."""
     CUR = None; OUTEN = True
+    # Park frame (model alpha along the phase of duty index 0), measured with the rotor held still at several resolver
+    # angles (slope 1 in every case: the resolver angle is already electrical):
+    #   step-21 test vector (FUN_1C800; a power-up test that must not turn the wheel, so taken as the pure d axis):
+    #     current at theta + 5.67 rad (77 A)
+    #   positive assist command: current at theta + 4.18 rad, i.e. 85 deg from the test vector (a small d share)
+    # Model q (= t + pi/2) is put 90 deg behind the test vector: t = theta + 5.67 - pi = theta + 2.53. An offset fitted on
+    # the assist current instead (2.61) leaks ~6 A of q into the test vector and the free rotor fails step 21.
+    PH = (0, 1, 2); TH_SIGN = 1.0; TH_OFF = float(os.environ.get('CRV_TH_OFF', '2.53'))
+    TQ_MAIN, TQ_SUB = 0x3FFF222, 0x3FFF262          # torque sensor main / sub (complementary), see CrvSteer
     SENSE_CH = (0x3FFF226, 0x3FFF268, 0x3FFF266); BUS = 0x3FFF272
     PH_GAIN, BUS_GAIN, UNIT = 0x2599 / 16384 * 1.02, 0xA7D6 / 65536, 0.01
     def __init__(s, c, stage, supply, R=0.020):
-        super().__init__(c, Gi=0.0); s.ps, s.sup, s.R = stage, supply, R
+        super().__init__(c, Gi=1.0); s.ps, s.sup, s.R = stage, supply, R
         m = tuple(int(x) for x in os.environ.get('CRV_CUR_MAP', '0,1,2').split(','))
         s.CUR = dict(zip(s.SENSE_CH, m)); s.CUR_SIGN = float(os.environ.get('CRV_CUR_SIGN', '1'))
         c._msensor = c._resolver                                                   # Park frame angle = resolver theta
-        del c._motor          # accord9g/emu.py routes ADC reads to c._motor with the Accord channel map; this board's are below
+    def read(s, a, n):
+        """accord9g/emu.py routes the Accord's ADC channels to c._motor.read; on this board those are other signals, so
+        return the register as is (this board's senses are handled by read_crv from the application hook)."""
+        r = s.c._regs; k = a & ~1; v = r.get(k, 0) | r.get(k + 1, 0) << 8
+        return (v >> 8 if a & 1 else v) & 0xFF if n == 1 else v
+    def iq(s):
+        """q-axis current in amps (the plant's motor torque input)"""
+        return super().iq() / s.Gi * s.amps_per_duty() if s.Gi else 0.0
     def duties(s):
         return super().duties() if s.ps.relay() else None
     def amps_per_duty(s): return s.sup.mv() / 1000.0 / s.R
@@ -196,9 +212,24 @@ class MotorCurrent(Motor):
         d = s.duties(); i = [x * s.amps_per_duty() for x in s.currents()]
         return i, (max(0.0, sum(x * y for x, y in zip(d, i))) if d else 0.0)
     def read_crv(s, a, raw):
+        if a in (s.TQ_MAIN, s.TQ_SUB):
+            st = getattr(s.c, '_steer', None); t = st.twist_raw() if st is not None else 0.0
+            return int(max(0, min(0xFFF0, raw + (t if a == s.TQ_MAIN else -t)))) & 0xFFF0
         i, ib = s.amps()
         v = raw + (ib / s.UNIT / s.BUS_GAIN if a == s.BUS else s.CUR_SIGN * i[s.CUR[a]] / s.UNIT / s.PH_GAIN)
         return int(max(0, min(0xFFF0, v))) & 0xFFF0
+
+import steer2m
+class CrvSteer(steer2m.Steer2M):
+    """accord9g/ 2-mass steering plant (steer2m.Steer2M on clarity_plant2, torques in that plant's command counts) on
+    this board: motor torque = KI * q-axis current (A, MotorCurrent.iq), rotor angle -> resolver theta (E electrical
+    radians per wheel radian), bar twist -> torque sensor main ADC0 ch0 (+) / sub ADC1 ch0 (-) in raw counts (Gts per
+    plant sensor count). Firmware torque: 4-sample mean of the main channel -> 0x3FF8C70 (raw - 0x8000) and 0x3FF8C68.
+    PLACEHOLDERS (no CR-V fit yet): KI, Gts, E, ke and the plant constants (Clarity fit). Driver hand torque: .driver
+    (plant sensor counts). .v (m/s) follows the vehicle speed you feed."""
+    def __init__(s, c, kph=0.0, KI=110.9, Gts=0.5, E=60.0, th_e0=None, ke=0.0003, params=None):
+        th0 = c._resolver.theta if th_e0 is None else th_e0
+        super().__init__(c, kph=kph, Ku=0.0, ke=ke, E=E, th_e0=th0, Gts=Gts, params=params, KI=KI)
 
 class SubLink:
     """Stand-in for the on-board monitor microcontroller on the clocked serial link (CSIB0, DMA driven): DMA ch1 sends the
@@ -235,10 +266,15 @@ class CanRx(can_rx.RX):
 
 # Default receive set for CAN config 0x01 (slots 0-8): period ms, payload (last byte's counter / checksum bits are filled in).
 # Contents are placeholders (zero) except where noted; only the framing is known to be right.
-def frames(lkas=None):
+def frames(lkas=None, kph=0.0, rpm=0):
     """lkas: None = no 0x194; else (torque12, byte2) -> 0x194 STEERING_CONTROL payload (parser FUN_336E8: torque =
-    signed 12 bits from byte 0 + byte 1 b7:4, byte 2 & 0x87)"""
-    t = {0x158: (10, bytes(8)), 0x17C: (10, bytes(8)), 0x324: (100, bytes(8)), 0x091: (10, bytes(8)),
+    signed 12 bits from byte 0 + byte 1 b7:4, byte 2 & 0x87).
+    kph -> 0x158 bytes 0-1 and 4-5 (0.01 km/h, big-endian; FUN_1F678 takes bytes 4-5 -> 0x3FF9488).
+    rpm -> 0x17C bytes 2-3 (engine speed, big-endian -> 0x3FF948A -> 0x3FF8C94).
+    The drive stage powers up (sequencer step 13 -> 14, FUN_23224) once engine speed >= 300 or vehicle speed
+    >= 10 km/h, and powers down below 100 rpm and 4 km/h."""
+    v = max(0, min(30000, int(round(kph * 100)))); e = max(0, min(0xFFFF, int(rpm)))
+    t = {0x158: (10, bytes([v >> 8, v & 0xFF, 0, 0, v >> 8, v & 0xFF, 0, 0])), 0x17C: (10, bytes([0, 0, e >> 8, e & 0xFF, 0, 0, 0, 0])), 0x324: (100, bytes(8)), 0x091: (10, bytes(8)),
          0x156: (10, bytes(6)), 0x1EA: (20, bytes(8)), 0x1A4: (20, bytes(8)), 0x1D0: (20, bytes(8))}
     if lkas is not None:
         tq, b2 = lkas; tq &= 0xFFF
@@ -296,7 +332,7 @@ def mk(ee_path=None, verbose=True):
             if not w and (a26 & ~1) in CrvStage.PH:
                 v = ps.phase(ps._r16(a26 & ~1))
                 return (v >> 8 if a26 & 1 else v) & 0xFF if n == 1 else v
-            if not w and (a26 & ~1) in MotorCurrent.SENSE_CH + (MotorCurrent.BUS,):
+            if not w and (a26 & ~1) in MotorCurrent.SENSE_CH + (MotorCurrent.BUS, MotorCurrent.TQ_MAIN, MotorCurrent.TQ_SUB):
                 k = a26 & ~1; v = mc.read_crv(k, ps._r16(k)); return (v >> 8 if a26 & 1 else v) & 0xFF if n == 1 else v
             if 0x3FEE000 <= a26 < 0x3FEE060:
                 r = fcan.access(a26, n, w, v)
