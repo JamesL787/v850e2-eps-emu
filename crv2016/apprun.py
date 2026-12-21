@@ -22,7 +22,7 @@ os.environ.setdefault('A9G_BOOT', os.environ.get('CRV_FLASH', ''))   # accord9g/
 import _paths
 FLASH = _paths.need('CRV_FLASH')
 import emu, mkemu, bootrun, irq
-from power_stage import PowerStage, P3 as P3_ADDR
+from power_stage import PowerStage, Motor, P3 as P3_ADDR
 import can_rx
 from eeprom25 import EEPROM25
 
@@ -92,8 +92,10 @@ class StageSupply:
     on level = a running unit (0xA2D0, 9.95 V)."""
     ADC, PORT, BIT = 0x3FFF22E, 0x3FFF402, 0x20
     def __init__(s, regs, on_raw=0xA2D0): s.regs, s.on_raw = regs, on_raw
+    def on(s): return bool(s.regs.get(s.PORT, 0) & s.BIT)
+    def mv(s): return (s.on_raw if s.on() else 0) * 7819 / 32768
     def read(s, a, n):
-        v = s.on_raw if s.regs.get(s.PORT, 0) & s.BIT else 0
+        v = s.on_raw if s.on() else 0
         return (v >> 8 if a & 1 else v) & 0xFF if n == 1 else v
 
 class RefMon:
@@ -167,6 +169,36 @@ class CrvStage(PowerStage):
     def phase(s, raw):
         en, f = s._update()
         return 0x2660 if f and s.relay() else raw                   # 0x2660 ~ 0 mV on the 10000/32768 - 3000 scale
+
+class MotorCurrent(Motor):
+    """The accord9g/ motor model (power_stage.Motor: same bridge timer 0xFFFFF540/558/55A-E, P3.0 enable, six-output
+    enable rule, L/R lag, back-EMF, Park frame, Steer2M plant hookup) with this board's sensing:
+      three phase-current senses ADC0 ch2 / ADC1 ch3 / ADC1 ch2 -> 0x3FF8E5E / E62 / E66 (FUN_11868 / 11618 / 1176C:
+      (raw - learned offset 0x3FF8F20/22/24) * trim * 0x2599 >> 14); their sum is checked (FUN_19EF4, fault 0x56)
+      bus current ADC1 ch8 -> 0x3FF8FEA: (raw - 0x268B) * 0xA7D6 >> 16, 527 at rest; sequencer step 21 (FUN_1C800)
+      applies a test vector and needs >= 2000 (fault 0x20)
+    and the motor relay in series (no current with the relay open). Resolver theta drives the Park frame.
+    ASSUMPTIONS, not verified on a car: 0.01 A per firmware count on both conversions; R = 20 mOhm; which phase each
+    sense sees (CRV_CUR_MAP, duty index per channel) and its polarity (CRV_CUR_SIGN)."""
+    CUR = None; OUTEN = True
+    SENSE_CH = (0x3FFF226, 0x3FFF268, 0x3FFF266); BUS = 0x3FFF272
+    PH_GAIN, BUS_GAIN, UNIT = 0x2599 / 16384 * 1.02, 0xA7D6 / 65536, 0.01
+    def __init__(s, c, stage, supply, R=0.020):
+        super().__init__(c, Gi=0.0); s.ps, s.sup, s.R = stage, supply, R
+        m = tuple(int(x) for x in os.environ.get('CRV_CUR_MAP', '0,1,2').split(','))
+        s.CUR = dict(zip(s.SENSE_CH, m)); s.CUR_SIGN = float(os.environ.get('CRV_CUR_SIGN', '1'))
+        c._msensor = c._resolver                                                   # Park frame angle = resolver theta
+        del c._motor          # accord9g/emu.py routes ADC reads to c._motor with the Accord channel map; this board's are below
+    def duties(s):
+        return super().duties() if s.ps.relay() else None
+    def amps_per_duty(s): return s.sup.mv() / 1000.0 / s.R
+    def amps(s):
+        d = s.duties(); i = [x * s.amps_per_duty() for x in s.currents()]
+        return i, (max(0.0, sum(x * y for x, y in zip(d, i))) if d else 0.0)
+    def read_crv(s, a, raw):
+        i, ib = s.amps()
+        v = raw + (ib / s.UNIT / s.BUS_GAIN if a == s.BUS else s.CUR_SIGN * i[s.CUR[a]] / s.UNIT / s.PH_GAIN)
+        return int(max(0, min(0xFFF0, v))) & 0xFFF0
 
 class SubLink:
     """Stand-in for the on-board monitor microcontroller on the clocked serial link (CSIB0, DMA driven): DMA ch1 sends the
@@ -255,7 +287,7 @@ def mk(ee_path=None, verbose=True):
         # (0xFFFFF406 b5, toggled by FUN_128E0), echo = interrupt 10 (FUN_261D8 counts; FUN_26260 wants 3..5 edges per
         # 8 ticks -> 0x3FF8ED7), stage feedback P6.4 / P6.6 low before kicking (0x3FF8ED3/ED4 -> 0x3FF8ED6 starts the kick),
         # high while echoes arrive (0x3FF8FC8/FC9 = 0, sequencer step 8 FUN_1D170, fault 0x0B); P6.7 = ignition (0x3FF8ED5).
-        ps = CrvStage(c); sub = c._sublink = SubLink(c)
+        ps = CrvStage(c); sub = c._sublink = SubLink(c); mc = c._motorcur = MotorCurrent(c, ps, sup)
         def periph(a, n, w, v):
             a26 = a & 0x03FFFFFF
             if not w and (a26 & ~1) in (Resolver.SIN, Resolver.COS): return res.read(a26, n)
@@ -264,6 +296,8 @@ def mk(ee_path=None, verbose=True):
             if not w and (a26 & ~1) in CrvStage.PH:
                 v = ps.phase(ps._r16(a26 & ~1))
                 return (v >> 8 if a26 & 1 else v) & 0xFF if n == 1 else v
+            if not w and (a26 & ~1) in MotorCurrent.SENSE_CH + (MotorCurrent.BUS,):
+                k = a26 & ~1; v = mc.read_crv(k, ps._r16(k)); return (v >> 8 if a26 & 1 else v) & 0xFF if n == 1 else v
             if 0x3FEE000 <= a26 < 0x3FEE060:
                 r = fcan.access(a26, n, w, v)
                 if r is not None: return 0 if w else r
@@ -273,9 +307,17 @@ def mk(ee_path=None, verbose=True):
                 k = c._tz1poll = getattr(c, '_tz1poll', 0) + 1                     # while TZ1 runs: compare due on poll 125
                 if k == 125: c._regs[0x3FFF196] = c._regs.get(0x3FFF196, 0x47) | 0x80
             elif w and a26 == 0x3FFF6E0: c._tz1poll = 0
-            if w and a26 == 0x3FFF6E1 and n == 1 and v & 0x40:                   # timer CTL1 b6 = software trigger (EST):
-                return fn(a, n, w, v & ~0x40)                                        # starts the timer, always reads 0. Step 21
-                                                                                     # re-arms with 0x41; FUN_28B28 wants 1 (fault 0x70)
+            if w and a26 == 0x3FFF6E1 and n == 1 and v & 0x40:                   # TZ1 CTL1 b6 = software trigger (EST):
+                r = fn(a, n, w, v & ~0x40)                                           # starts the timer, always reads 0 (FUN_28B28
+                # read-back check, fatal 0x70). Running state re-arms this one-shot every tick; its compare match
+                # (INTTZ1CM, flag 0xFFFFF196) triggers DMA ch0, which moves the three PWM duties 0x3FF9064.. to the
+                # bridge timer compare registers 0xFFFFF55A/55C/55E. Modelled as an immediate match.
+                # Power-up uses of the same start: clock check (DMA ch0 off, flag polled, CLOCK_CHECKS) and the DMA check
+                # (first ch0 transfer, compare due on poll 125, below) keep their own models.
+                if c._regs.get(0x3FFF30E, 0) & 1 and dma.count[0] >= 1:
+                    c._regs[0x3FFF196] = c._regs.get(0x3FFF196, 0x47) & 0x7F; dma.check(fn)
+                    c._regs[0x3FFF196] |= 0x80; dma.check(fn)
+                return r
             if w and a26 == SubLink.DCHC1 and v & 1:                              # main starts a link transfer
                 r = fn(a, n, w, v); sub.exchange(); return r
             r = fn(a, n, w, v); dma.check(fn); return r

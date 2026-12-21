@@ -56,11 +56,13 @@ Built on application 39990-T0A-A200, with an EEPROM rebuilt from a RAM read and 
   Stage, phase and battery voltages are within 5 mV. CAN TX: 0x18E and 0x18F at 100 Hz, 0x421 at about 3.3 Hz.
 - **Moving (speed on 0x158):** steps 14-20 pass (relay closes, relay-closed phase tests). Step 21 (FUN_1C800) enables
   the whole bridge, applies a test voltage vector (0x3FF8EDA = ROM 0x189C) and wants the bus-current reading
-  ADC1 ch8 -> 0x3FF8FEA to rise to >= 2000: fault 0x20 until there is a motor current model.
+  ADC1 ch8 -> 0x3FF8FEA to rise to >= 2000 (fault 0x20). With the motor current model it passes and the sequencer
+  reaches step 22 (running); a 3 s run at 40 km/h is fault-free with the current loop holding about 1 A.
 
 Negative controls (each stand-in broken on purpose must bring its fault back): reference monitor stuck at 2 V → 0x45;
 monitor MCU reporting P6.4 inverted → 0x0D; monitor link silent → 0x46; stage never ready → 0x22; relay welded → 0x21;
-relay never closes → 0x09; 0x194 with a bad checksum or a frozen counter → rejected (slot checksum-error /
+relay never closes → 0x09; one phase-current sense dead → 0x56 (sum of the three currents); bus-current
+sense dead → 0x20; 0x194 with a bad checksum or a frozen counter → rejected (slot checksum-error /
 counter-unchanged flags set, contents not taken). (A monitor MCU that never mirrors at all does not fault: the stage
 monitors are low for fewer link frames than the 50-frame mismatch limit.)
 
@@ -68,9 +70,12 @@ The stand-ins are inferred from what the firmware checks, not from a schematic.
 
 Open:
 
-- Motor current: ADC1 ch8 is the bus-current sense (offset ~527 at rest); step 21 and normal assist need the
-  `accord9g/` current model (`PowerStage.currents()`) and a steering plant wired to this board.
+- Motor current: `MotorCurrent` is `accord9g/` `power_stage.Motor` with this board's senses (three phase currents
+  ADC0 ch2 / ADC1 ch3 / ADC1 ch2, bus current ADC1 ch8) and the relay in series. Sense-to-phase wiring: the direct
+  mapping (`CRV_CUR_MAP=0,1,2`) is the only one of those tried that keeps the firmware current loop stable at every
+  rotor angle; the others run away (~150 A). Scaling (0.01 A per count, 20 mOhm) is assumed. No steering plant
+  or torque sensor is wired yet, so the rotor does not turn.
 - CAN receive contents are placeholders except vehicle speed and the 0x194 framing.
-- The PWM timer is not run continuously, so the duty DMA fires only during the power-up check.
+- The PWM duty DMA is modelled as an immediate compare match each time the running state re-arms the timer.
 - Interrupts delivered in 1 ms chunks give a false task-overrun fault (0x2E) at about 205 ms; `run()` defaults to
   0.05 ms chunks, which do not. Not yet explained.
