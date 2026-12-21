@@ -18,28 +18,48 @@ delivery, timer stand-ins).
 | two clock cross-check stand-ins | power-up checks that poll a timer's interrupt flag and require the count to land in a window |
 | DMA controller model (`DMA`) | the application moves the three motor PWM duties from RAM to the timer compare registers by DMA channel 0 (trigger INTTZ1CM), and checks the DMA registers at power-up and periodically |
 | BSW / BSH / HSW in the core | used by the application's CPU self-test (`v850emu/v850_core.c`, test in `tests/test_smoke.py`) |
+| aFCAN global registers (`FCANGlobal`) | set/clear-style C0GMCTRL / C0CTRL / C0IE / C0INTS; without them CAN init fails (fault 0x37) |
+| resolver (`Resolver`) | sin/cos on ADC0 ch1 / ADC1 ch1, present only while the excitation is enabled (zero-calibration and amplitude checks, faults 0x0C / 0x78) |
+| switched stage supply (`StageSupply`) | ADC0 ch6 follows the supply switch P2.5 (off at sequencer step 3, on after step 5; faults 0x06 / 0x3A) |
+| reference cross-check (`RefMon`) | ADC0 ch5 and ADC1 ch5 read the same reference, ~4.0 V or ~2.0 V selected by P2.6 (fault 0x45) |
+| drive stage (`CrvStage`) | the `accord9g/` kick-and-echo model (kick P3.5, echo on interrupt 10, monitors P6.4 / P6.6), plus the sequencer step-11 stage test: monitor low after enable until a forced phase output has charged the stage, forced phase reads the supply (faults 0x0B / 0x22) |
+| monitor-MCU link (`SubLink`) | 5-byte DMA exchange on CSIB0: sequence-numbered, checksummed replies that mirror the stage monitors (faults 0x46 / 0x0D) |
+| EEPROM builder (`mkee.py`) | builds a 25xx image whose 18 blocks pass their CRC-16 / inverted-sum checks (faults 0x01 / 0x02); variant and CAN-config bytes are arguments |
+| EEPROM from a RAM read (`ee_from_ram.py`) | rebuilds the EEPROM image from a RAM read of a running unit (the application keeps every block mirrored in RAM) and verifies each block's own check |
 
 ## Usage
 
 ```bash
 export CRV_FLASH=/path/to/eps_flash.bin   # plain flash read: boot 0x0-0x17FF, application 0x1800-0x37FFF, loader 0x38000+
 export V850_OUT=/path/to/out              # optional (default ./out)
-python3 crv2016/apprun.py 1500            # run 1.5 s: fault-log calls, interrupt rates, DMA transfers, CAN TX
+python3 crv2016/mkee.py $V850_OUT/ee.bin 1 1          # synthetic EEPROM: variant 1, CAN config 0x01 (LKAS on 0x194)
+# or, from a 12 KB RAM read (0x3FF8000-0x3FFAFFF) of a running unit:
+python3 crv2016/ee_from_ram.py ram.bin $V850_OUT/ee.bin
+EE=$V850_OUT/ee.bin python3 crv2016/apprun.py 1500    # run 1.5 s: fault-log calls, interrupt rates, DMA transfers, CAN TX
 ```
 
 `apprun.mk()` and `apprun.run()` can be imported for your own scripts.
 
 ## Status
 
-Built on application 39990-T0A-A200. It passes every power-up self-test and enables interrupts at about 227 ms. In a
-1.5 s run there is no fatal stop, and the control tick and ADC interrupts both run at about 3.9 kHz.
+Built on application 39990-T0A-A200. With an EEPROM rebuilt from a RAM read and the ADC levels of a running unit,
+the application completes its power-up sequencer to step 13 (the running state) with no fault-log calls for the first
+5.6 s. It then matches that unit's RAM in sequencer step, system state word, mode, variant, LKAS CAN config, monitor flags,
+resolver offsets, PWM duties and LKAS torque (0). Stage, phase and battery voltages are within 5 mV. CAN TX: 0x18E and
+0x18F at 100 Hz, 0x421 at about 3.3 Hz.
+
+Negative controls (each stand-in broken on purpose must bring its fault back): reference monitor stuck at 2 V → 0x45;
+monitor MCU reporting P6.4 inverted → 0x0D; monitor link silent → 0x46; stage never ready → 0x22; forced phase at 0 V
+while enabled → 0x22. (A monitor MCU that never mirrors at all does not fault: the stage monitors are low for fewer
+link frames than the 50-frame mismatch limit.)
+
+The stand-ins are inferred from what the firmware checks, not from a schematic.
 
 Open:
 
-- Four non-fatal fault-log calls (0x01, 0x02 at about 199 ms; 0x37 at 225 ms; 0x57 at 233 ms). These are sensor,
-  supply and monitor-link plausibility checks; the `accord9g/` power-stage and sub-CPU stand-ins are not yet mapped to
-  this application's addresses.
-- No CAN transmission yet.
+- No CAN RX feed yet. The per-slot receive-timeout flags (0x3FF8F5C + slot) are set for slots 1-8 (0x17C, 0x324, 0x091,
+  0x156, 0x1EA, 0x1A4, 0x1D0, 0x194); a running unit has them clear. With LKAS configured, the missing 0x194 is
+  logged as fault 0x7A at about 5.6 s.
 - The PWM timer is not run continuously, so the duty DMA fires only during the power-up check.
 - Interrupts delivered in 1 ms chunks give a false task-overrun fault (0x2E) at about 205 ms; `run()` defaults to
   0.05 ms chunks, which do not. Not yet explained.

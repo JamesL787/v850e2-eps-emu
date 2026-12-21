@@ -15,13 +15,14 @@ Input (YOUR file; nothing proprietary ships in this repository):
   CRV_FLASH   plain flash read of the EPS (boot 0x0-0x17FF, application 0x1800-0x37FFF, loader 0x38000+)
   EE          optional EEPROM image (default: blank 25xx part)
 Usage:  python3 crv2016/apprun.py [ms] [chunks_per_ms]"""
-import os, sys, collections, time
+import os, sys, collections, time, math
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', 'accord9g'))
 os.environ.setdefault('A9G_BOOT', os.environ.get('CRV_FLASH', ''))   # accord9g/mkemu reads it at import
 import _paths
 FLASH = _paths.need('CRV_FLASH')
 import emu, mkemu, bootrun, irq
+from power_stage import PowerStage, P3 as P3_ADDR
 from eeprom25 import EEPROM25
 
 GP = 0x3FF4000
@@ -71,6 +72,128 @@ class DMA:
             if now and not s.prev.get((ch, ic)): s.fire(ch, rw)
             s.prev[(ch, ic)] = now
 
+# ADC inputs. The application copies its conversions into a 20-entry array (0x3FF9070, passed to FUN_11B54):
+# [0..9] = ADC0 ch0..9, [10] unused, [11..19] = ADC1 ch0..8. Default presets below are the levels of a running unit
+# (raw, 12-bit left-aligned); the application's own scalings of these reproduce the values that unit computed
+# (e.g. ADC0 ch6 0xA2D0 -> 9949 mV switched stage supply, ADC0 ch7 0x4920 -> 2713 mV phase, ADC1 ch8 0x29B0 -> 527 mV).
+# Override with ADC_PRESET / your own read. Known channels:
+#   ADC0 ch1 / ADC1 ch1 = resolver sin / cos (Resolver), ADC0 ch6 = switched stage supply (StageSupply),
+#   ADC0 ch7, ADC1 ch6, ADC1 ch7 = phase voltages (must stay < 0.3*supply + 0.4 V while the bridge is idle: sequencer
+#   step 6 FUN_1CC68, fault 0x1D), ADC1 ch8 -> 0x3FF8FEA (over-voltage check >= 15.0 V, FUN_19E10, fault 0x57).
+ADC0 = [0x80C0, 0x4050, 0x7F80, 0x7690, 0x9E40, 0x66B0, 0xA2D0, 0x4920, 0x7640, 0x0210]
+ADC1 = [0x7FA0, 0x9F40, 0x7F10, 0x8060, 0x8000, 0xCC80, 0x4930, 0x48E0, 0x29B0, 0x8000]
+ADC_PRESET = {**{0x3FFF222 + 2 * i: v for i, v in enumerate(ADC0)}, **{0x3FFF262 + 2 * i: v for i, v in enumerate(ADC1)}}
+
+class StageSupply:
+    """Switched power-stage supply stand-in: port P2 bit 5 (0xFFFFF402, set after sequencer step 5) switches it; ADC0 ch6
+    (0x3FFF22E) reads it as 0x3FF8FDE = raw * 7819/32768 mV. Off it must fall to <= 6.0 V within 500 ticks (sequencer step 3,
+    FUN_1D83C, fault 0x06); on it must stay inside 4.0..12.0 V (FUN_11D68 via FUN_1B2E0, fault 0x3A). Instant switching;
+    on level = a running unit (0xA2D0, 9.95 V)."""
+    ADC, PORT, BIT = 0x3FFF22E, 0x3FFF402, 0x20
+    def __init__(s, regs, on_raw=0xA2D0): s.regs, s.on_raw = regs, on_raw
+    def read(s, a, n):
+        v = s.on_raw if s.regs.get(s.PORT, 0) & s.BIT else 0
+        return (v >> 8 if a & 1 else v) & 0xFF if n == 1 else v
+
+class RefMon:
+    """Switched reference read back on both converters (a cross-check of ADC0 against ADC1): port P2.6 (0xFFFFF402 b6,
+    copied to 0x3FF8FC7) selects ~4.0 V / ~2.0 V; ADC0 ch5 -> 0x3FF9002 and ADC1 ch5 -> 0x3FF9004 (mV = raw * 5000/65536).
+    FUN_1A8E0 raises fault 0x45 if the two differ by >= 100 mV or 0x3FF9002 is >= 200 mV off 4000 (P2.6 = 1) / 2000 (P2.6 = 0).
+    Levels = the two values seen on a running unit (0xCC80 = 3994 mV, 0x66B0 = 2005 mV)."""
+    CH, PORT, BIT = (0x3FFF22C, 0x3FFF26C), 0x3FFF402, 0x40
+    def __init__(s, regs, hi=0xCC80, lo=0x66B0): s.regs, s.hi, s.lo = regs, hi, lo
+    def read(s, a, n):
+        v = s.hi if s.regs.get(s.PORT, 0) & s.BIT else s.lo
+        return (v >> 8 if a & 1 else v) & 0xFF if n == 1 else v
+
+class Resolver:
+    """Motor position sensor stand-in: ADC0 ch1 (0x3FFF224) = sin, ADC1 ch1 (0x3FFF264) = cos, around mid-scale 0x8000
+    (the same result registers the accord9g/ motor-sensor model uses). Driven only while the excitation timer runs with
+    its output on (TAA0: 0xFFFFF600 b7 CE and 0xFFFFF603 b2): the power-up zero calibration (FUN_10E54) switches the
+    output off and needs both channels at mid-scale (29189..36543), else fault 0x0C after 4 tries. Amplitude check
+    (sin^2+cos^2)>>17 in 806..6276 (fault 0x78); amplitude 18139 gives 2510. Set .theta (rad) to turn the rotor."""
+    SIN, COS = 0x3FFF224, 0x3FFF264
+    # centres = typical calibrated zero offsets (0x3FF8F10 / 0x3FF8F14), amplitude = typical |(sin, cos) - centre|
+    def __init__(s, regs, amp=18139, c_sin=0x7F90, c_cos=0x7F50): s.regs, s.amp, s.c, s.theta = regs, amp, {0x3FFF224: c_sin, 0x3FFF264: c_cos}, 0.0
+    def on(s): return s.regs.get(0x3FFF600, 0) & 0x80 and s.regs.get(0x3FFF603, 0) & 4
+    def read(s, a, n):
+        k = a & ~1; f = math.sin if k == s.SIN else math.cos
+        v = s.c[k] + (int(round(s.amp * f(s.theta))) if s.on() else 0)
+        v = max(0, min(0xFFF0, v)) & 0xFFF0                                       # 12-bit result, left-aligned (results come in 0x10 steps)
+        return (v >> 8 if a & 1 else v) & 0xFF if n == 1 else v
+
+class CrvStage(PowerStage):
+    """CR-V stage on top of the Accord kick/echo model. Sequencer step 11 (FUN_1C41C) after step 10 sets the enable P3.0
+    (0x3FF8EC7 -> 0x3FF8FC1): (a) the monitor P6.4 must read low (0x3FF8FC8 = 1 -> 0x3FF8C60 bits 9:8 = 2); (b) the firmware
+    then forces one phase output (0x3FF8ECF = 1 -> FUN_12EA8: 0xFFFFF543 b5) and wants phase ADC1 ch7 (0x3FF8FF0) >= 1000 mV
+    for 10 counts (FUN_1C41C: below 1000 = fail flag) -> 0x3FF8ED0 = 1; (c) the monitor must read high again (fault 0x22 on timeout in any phase).
+    Modelled as a bootstrap supply: after enable the drive reports not-ready (P6.4 low) until the forced output has charged
+    it (on for >= CHARGE ms, ready once released); the forced phase reads the stage supply while on. STAND-IN, inferred from the checks, not a schematic."""
+    F543, PH = 0xFFFFF543, 0x3FFF270
+    CHARGE = 2
+    def __init__(s, c):
+        super().__init__(c); s.en_prev = 0; s.ready = False; s.force_t = None
+    def _update(s):
+        c = s.c; en = c._regs.get(P3_ADDR, 0) & 1; f = c._regs.get(s.F543 & 0x3FFFFFF, 0) & 0x20
+        if not en: s.ready = False
+        if f:
+            if s.force_t is None: s.force_t = c.s.cycles
+        else:                                   # charged once a forced low side of >= CHARGE ms is released
+            if en and s.force_t is not None and c.s.cycles - s.force_t >= s.CHARGE * irq.MS: s.ready = True
+            s.force_t = None
+        return en, f
+    def read_p6(s, base):
+        # P6.4 / P6.6 high while kick echoes arrive (Accord rule), but P3 b3 / b4 do NOT pull them low on this board: in
+        # sequencer step 11 phase 2 P3 = 0x9B (enable + b3 + b4) and the firmware waits for P6.4 high; a running unit at
+        # step 13 has 0x3FF8FC8 = FC9 = 0 with the enable on. P6.4 additionally low from enable until ready (bootstrap).
+        en, f = s._update(); u = 1 if s.up() else 0
+        a = u and (not en or s.ready); b = u
+        return (base & 0x0F) | (int(a) << 4) | ((0 if s.scs else 1) << 5) | (int(b) << 6) | (s.ig << 7)
+    def phase(s, raw):
+        en, f = s._update()
+        if not (en and f): return raw
+        mv = s.c.read(0x3FF8FFC, 2)                                    # forced phase sits at the stage supply
+        return min(0xFFF0, ((mv + 3000) * 32768 // 10000) & 0xFFF0)    # inverse of mV = raw * 10000/32768 - 3000
+
+class SubLink:
+    """Stand-in for the on-board monitor microcontroller on the clocked serial link (CSIB0, DMA driven): DMA ch1 sends the
+    main frame from RAM 0x3FFA7DC (halfword per byte) to 0xFFFFFA08; DMA ch2 receives 5 bytes into 0x3FFA7D0 and raises
+    DMA2IC (0xFFFFF1B6 b7), which FUN_268E8 polls. Main frame byte 0 = seq (0x3FF9B26) << 4 | mode << 1. Reply checked by
+    FUN_26868: byte 4 = ~(sum of bytes 0..3), (reply seq + 1) & 0xF == main's current seq (the sub answers the previous
+    frame), byte 0 b3/b2/b0 = status flags (0x3FF8E9B/E9C/E99), byte 1 -> 0x3FF8E98, byte 2 -> 16-slot table 0x3FF9B0C
+    indexed by seq (the sub streams an ID string there; filled with '?' here). The sub reads the stage monitors itself:
+    b2 must equal 0x3FF8FC8 (P6.4) and b3 0x3FF8FC9 (P6.6), else fault 0x0D (FUN_18E98) -> mirrored. b0 / byte 1 = 0 (as on a running unit).
+    Without valid replies 0x3FF8E96 = 1 and the stage-feedback interlock raises fault 0x46 (FUN_1A7A0)."""
+    TX, RX, DMA2IC, DCHC1, SEQ = 0x3FFA7DC, 0x3FFA7D0, 0x3FFF1B6, 0x3FFF31E, 0x3FF9B26
+    def __init__(s, c, ident=b'?' * 16): s.c, s.ident, s.n = c, ident, 0
+    def exchange(s):
+        c = s.c; seq = c.read(s.SEQ, 1) & 0xF   # the DMA buffer holds bytes 1..4; byte 0 goes to the TX register directly
+        rs = seq                                   # main checks one frame later, after bumping its seq: (rs + 1) & 0xF == seq then
+        mon = (c.read(0x3FF8FC9, 1) & 1) << 3 | (c.read(0x3FF8FC8, 1) & 1) << 2    # sub reads the same stage monitors
+        f = [rs << 4 | mon, 0, s.ident[rs], 0]; f.append((sum(f) & 0xFF) ^ 0xFF)
+        for i, b in enumerate(f): c.write(s.RX + 2 * i, 2, b)
+        c._regs[s.DMA2IC] = c._regs.get(s.DMA2IC, 0x47) | 0x80; s.n += 1
+
+class FCANGlobal:
+    """aFCAN module registers (manual U17666, CAN chapter) at 0x3FEE000: C0GMCTRL +0x00, C0CTRL +0x50, C0IE +0x56 are
+    set/clear registers (write: high byte sets, low byte clears; read: state), C0INTS +0x58 is clear-only.
+    C0GMCTRL reads GOM (b0), EFSD (b1) and MBON (b15, follows GOM). Mode changes complete at once (no bus timing).
+    accord9g/ leaves these as plain read-back registers; the CR-V application polls C0CTRL.OPMODE after writing 0x7F
+    (clear all modes) and raises fault 0x37 if it never reads 0."""
+    BASE = 0x3FEE000
+    def __init__(s): s.st = {0x00: 0, 0x50: 0, 0x56: 0, 0x58: 0}
+    def access(s, a, n, w, v):
+        off = a - s.BASE
+        if off & ~1 not in s.st: return None
+        k = off & ~1
+        if not w:
+            r = s.st[k] | ((s.st[k] & 1) << 15 if k == 0 else 0)
+            return (r >> 8 if off & 1 else r) & 0xFF if n == 1 else r
+        v = (v << 8 if off & 1 else v) & 0xFFFF if n == 1 else v & 0xFFFF
+        if k == 0x58: s.st[k] &= ~v & 0xFFFF
+        else: s.st[k] = (s.st[k] & ~(v & 0xFF) | (v >> 8)) & 0xFFFF
+        return True
+
 def mk(ee_path=None, verbose=True):
     """boot the CR-V image to its application entry; returns (cpu, eeprom)"""
     irq.VEC2STUB.clear(); irq.VEC2STUB.update(VECTORS)
@@ -86,15 +209,32 @@ def mk(ee_path=None, verbose=True):
         emu.v850.CPU.set_periph = capture
         try: c = mk0(image, ee)
         finally: emu.v850.CPU.set_periph = sp0
-        fn = box['fn']; dma = c._dma = DMA(c)
+        fn = box['fn']; dma = c._dma = DMA(c); fcan = c._fcan = FCANGlobal()
+        for a, v in ADC_PRESET.items(): c._regs[a], c._regs[a + 1] = v & 0xFF, v >> 8
+        res = c._resolver = Resolver(c._regs); sup = c._supply = StageSupply(c._regs); ref = c._refmon = RefMon(c._regs)
+        # power stage: same interface as the Accord board, so accord9g/power_stage.PowerStage is used unchanged. Kick = P3.5
+        # (0xFFFFF406 b5, toggled by FUN_128E0), echo = interrupt 10 (FUN_261D8 counts; FUN_26260 wants 3..5 edges per
+        # 8 ticks -> 0x3FF8ED7), stage feedback P6.4 / P6.6 low before kicking (0x3FF8ED3/ED4 -> 0x3FF8ED6 starts the kick),
+        # high while echoes arrive (0x3FF8FC8/FC9 = 0, sequencer step 8 FUN_1D170, fault 0x0B); P6.7 = ignition (0x3FF8ED5).
+        ps = CrvStage(c); sub = c._sublink = SubLink(c)
         def periph(a, n, w, v):
             a26 = a & 0x03FFFFFF
+            if not w and (a26 & ~1) in (Resolver.SIN, Resolver.COS): return res.read(a26, n)
+            if not w and (a26 & ~1) == StageSupply.ADC: return sup.read(a26, n)
+            if not w and (a26 & ~1) in RefMon.CH: return ref.read(a26, n)
+            if not w and (a26 & ~1) == CrvStage.PH:
+                r0 = c._regs; v = ps.phase(r0.get(CrvStage.PH, 0) | r0.get(CrvStage.PH + 1, 0) << 8); return (v >> 8 if a26 & 1 else v) & 0xFF if n == 1 else v
+            if 0x3FEE000 <= a26 < 0x3FEE060:
+                r = fcan.access(a26, n, w, v)
+                if r is not None: return 0 if w else r
             if not w and a26 in (0x3FFF30E, 0x3FFF31E, 0x3FFF32E, 0x3FFF33E):      # DCHCn: a read clears TC
                 val = fn(a, n, w, v); c._regs[a26] = c._regs.get(a26, 0) & 0x7F; dma.check(fn); return val
             if not w and a26 == 0x3FFF1B2 and c._regs.get(0x3FFF6E0, 0) & 0x80:    # power-up DMA check polls DMA0IC
                 k = c._tz1poll = getattr(c, '_tz1poll', 0) + 1                     # while TZ1 runs: compare due on poll 125
                 if k == 125: c._regs[0x3FFF196] = c._regs.get(0x3FFF196, 0x47) | 0x80
             elif w and a26 == 0x3FFF6E0: c._tz1poll = 0
+            if w and a26 == SubLink.DCHC1 and v & 1:                              # main starts a link transfer
+                r = fn(a, n, w, v); sub.exchange(); return r
             r = fn(a, n, w, v); dma.check(fn); return r
         c.set_periph(periph); return c
     emu.mk = mk_dma
