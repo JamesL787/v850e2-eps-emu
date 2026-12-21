@@ -23,6 +23,7 @@ import _paths
 FLASH = _paths.need('CRV_FLASH')
 import emu, mkemu, bootrun, irq
 from power_stage import PowerStage, P3 as P3_ADDR
+import can_rx
 from eeprom25 import EEPROM25
 
 GP = 0x3FF4000
@@ -123,37 +124,49 @@ class Resolver:
         return (v >> 8 if a & 1 else v) & 0xFF if n == 1 else v
 
 class CrvStage(PowerStage):
-    """CR-V stage on top of the Accord kick/echo model. Sequencer step 11 (FUN_1C41C) after step 10 sets the enable P3.0
-    (0x3FF8EC7 -> 0x3FF8FC1): (a) the monitor P6.4 must read low (0x3FF8FC8 = 1 -> 0x3FF8C60 bits 9:8 = 2); (b) the firmware
-    then forces one phase output (0x3FF8ECF = 1 -> FUN_12EA8: 0xFFFFF543 b5) and wants phase ADC1 ch7 (0x3FF8FF0) >= 1000 mV
-    for 10 counts (FUN_1C41C: below 1000 = fail flag) -> 0x3FF8ED0 = 1; (c) the monitor must read high again (fault 0x22 on timeout in any phase).
-    Modelled as a bootstrap supply: after enable the drive reports not-ready (P6.4 low) until the forced output has charged
-    it (on for >= CHARGE ms, ready once released); the forced phase reads the stage supply while on. STAND-IN, inferred from the checks, not a schematic."""
-    F543, PH = 0xFFFFF543, 0x3FFF270
+    """CR-V drive stage on top of the accord9g/ kick/echo model (kick P3.5, echo on interrupt 10, monitors P6.4 / P6.6).
+    STAND-IN inferred from the power-up checks, not from a schematic:
+    - Bridge outputs: 0xFFFFF542 b2/b4/b6 = high-side enables, 0xFFFFF543 b0/b2/b4 = low-side enables, each with a
+      static-level bit above it (accord9g/ power_stage.bridge_on). FUN_12084 / FUN_12EA8 (0x3FF8ECF = 1) takes one low
+      side off timer control and holds it on (0xFFFFF543 b5 set, b4 clear).
+    - Motor relay: coil PWM on 0xFFFFF70C / period 0xFFFFF6CC (FUN_1295C ramps 50 % -> 100 %, 0x3FF8FC0 = 1 when held).
+      Contacts closed at >= 50 % duty. (ADC1 ch4 -> 0x3FF8FF6 is NOT the coil node: FUN_19C90 wants it within ~3 V of
+      the battery readings whatever the coil does, fault 0x58; it keeps its preset.)
+    - Phase taps ADC0 ch7, ADC1 ch6, ADC1 ch7 sit on the motor side of the relay: bias (~2.7 V) with the relay open,
+      pulled to ~0 V through the motor when it is closed and a low side is held on.
+      Step 11 FUN_1C41C (relay open, low side held): ADC1 ch7 must stay >= 1000 mV (relay not welded, fault 0x22);
+      steps 15 / 16 FUN_1D3DC / FUN_1D564 (relay closed, low side held): ADC0 ch7 / ADC1 ch6 must fall <= 1000 mV
+      (relay conducts, faults 0x09 / 0x08).
+    - P6.4 low from stage enable P3.0 until a held low side has been released (step 11: low, then high again)."""
+    F542, F543, PH = 0x3FFF542, 0x3FFF543, (0x3FFF230, 0x3FFF26E, 0x3FFF270)
+    COIL, PERIOD = 0x3FFF70C, 0x3FFF6CC
     CHARGE = 2
     def __init__(s, c):
-        super().__init__(c); s.en_prev = 0; s.ready = False; s.force_t = None
+        super().__init__(c); s.ready = False; s.force_t = None
+    def _r16(s, a): r = s.c._regs; return r.get(a, 0) | r.get(a + 1, 0) << 8
+    def duty(s): return min(1.0, s._r16(s.COIL) / (s._r16(s.PERIOD) + 1))
+    def relay(s): return s.duty() >= 0.5
+    def low_held(s):
+        r = s.c._regs.get(s.F543, 0); return any(r & (2 << k) and not r & (1 << k) for k in (0, 2, 4))
     def _update(s):
-        c = s.c; en = c._regs.get(P3_ADDR, 0) & 1; f = c._regs.get(s.F543 & 0x3FFFFFF, 0) & 0x20
+        c = s.c; en = c._regs.get(P3_ADDR, 0) & 1; f = s.low_held()
         if not en: s.ready = False
         if f:
             if s.force_t is None: s.force_t = c.s.cycles
-        else:                                   # charged once a forced low side of >= CHARGE ms is released
+        else:
             if en and s.force_t is not None and c.s.cycles - s.force_t >= s.CHARGE * irq.MS: s.ready = True
             s.force_t = None
         return en, f
     def read_p6(s, base):
-        # P6.4 / P6.6 high while kick echoes arrive (Accord rule), but P3 b3 / b4 do NOT pull them low on this board: in
-        # sequencer step 11 phase 2 P3 = 0x9B (enable + b3 + b4) and the firmware waits for P6.4 high; a running unit at
-        # step 13 has 0x3FF8FC8 = FC9 = 0 with the enable on. P6.4 additionally low from enable until ready (bootstrap).
+        # P6.4 / P6.6 high while kick echoes arrive (Accord rule), but P3 b3 / b4 do NOT pull them low on this board:
+        # in step 11 P3 = 0x9B (enable + b3 + b4) and the firmware waits for P6.4 high; a running unit at step 13 has
+        # 0x3FF8FC8 = FC9 = 0 with the enable on.
         en, f = s._update(); u = 1 if s.up() else 0
         a = u and (not en or s.ready); b = u
         return (base & 0x0F) | (int(a) << 4) | ((0 if s.scs else 1) << 5) | (int(b) << 6) | (s.ig << 7)
     def phase(s, raw):
         en, f = s._update()
-        if not (en and f): return raw
-        mv = s.c.read(0x3FF8FFC, 2)                                    # forced phase sits at the stage supply
-        return min(0xFFF0, ((mv + 3000) * 32768 // 10000) & 0xFFF0)    # inverse of mV = raw * 10000/32768 - 3000
+        return 0x2660 if f and s.relay() else raw                   # 0x2660 ~ 0 mV on the 10000/32768 - 3000 scale
 
 class SubLink:
     """Stand-in for the on-board monitor microcontroller on the clocked serial link (CSIB0, DMA driven): DMA ch1 sends the
@@ -173,6 +186,32 @@ class SubLink:
         f = [rs << 4 | mon, 0, s.ident[rs], 0]; f.append((sum(f) & 0xFF) ^ 0xFF)
         for i, b in enumerate(f): c.write(s.RX + 2 * i, 2, b)
         c._regs[s.DMA2IC] = c._regs.get(s.DMA2IC, 0x47) | 0x80; s.n += 1
+
+class CanRx(can_rx.RX):
+    """CAN receive into the CR-V application: the accord9g/ model (receive-history register 0x3FEE060, buffer m at
+    0x3FEE100 + 0x20 m, Honda checksum + 2-bit counter filled in by can_rx.honda) with this application's mailbox map.
+    Mailbox m = slot m of the ID table at ROM 0x4C40; RX handlers at ROM 0x4CB8 (polled by FUN_27940). Every handler
+    validates with FUN_1F168: checksum = nibble sum seeded with nibblesum(ID) + 8, counter (last byte b5:4) must change.
+    A missing ID sets its receive-timeout flag 0x3FF8F5C + m (FUN_1F2A4); with LKAS configured a missing 0x194 is
+    logged as fault 0x7A."""
+    MAILBOX = {0x158: 0, 0x17C: 1, 0x324: 2, 0x091: 3, 0x156: 4, 0x1EA: 5, 0x1A4: 6, 0x1D0: 7, 0x194: 8,
+               0x1B0: 13, 0x13C: 14, 0x1A6: 15}
+    def push(s, cid, payload):
+        saved = can_rx.MAILBOX; can_rx.MAILBOX = s.MAILBOX
+        try: super().push(cid, payload)
+        finally: can_rx.MAILBOX = saved
+
+# Default receive set for CAN config 0x01 (slots 0-8): period ms, payload (last byte's counter / checksum bits are filled in).
+# Contents are placeholders (zero) except where noted; only the framing is known to be right.
+def frames(lkas=None):
+    """lkas: None = no 0x194; else (torque12, byte2) -> 0x194 STEERING_CONTROL payload (parser FUN_336E8: torque =
+    signed 12 bits from byte 0 + byte 1 b7:4, byte 2 & 0x87)"""
+    t = {0x158: (10, bytes(8)), 0x17C: (10, bytes(8)), 0x324: (100, bytes(8)), 0x091: (10, bytes(8)),
+         0x156: (10, bytes(6)), 0x1EA: (20, bytes(8)), 0x1A4: (20, bytes(8)), 0x1D0: (20, bytes(8))}
+    if lkas is not None:
+        tq, b2 = lkas; tq &= 0xFFF
+        t[0x194] = (10, bytes([tq >> 4, (tq & 0xF) << 4, b2, 0]))
+    return t
 
 class FCANGlobal:
     """aFCAN module registers (manual U17666, CAN chapter) at 0x3FEE000: C0GMCTRL +0x00, C0CTRL +0x50, C0IE +0x56 are
@@ -222,8 +261,9 @@ def mk(ee_path=None, verbose=True):
             if not w and (a26 & ~1) in (Resolver.SIN, Resolver.COS): return res.read(a26, n)
             if not w and (a26 & ~1) == StageSupply.ADC: return sup.read(a26, n)
             if not w and (a26 & ~1) in RefMon.CH: return ref.read(a26, n)
-            if not w and (a26 & ~1) == CrvStage.PH:
-                r0 = c._regs; v = ps.phase(r0.get(CrvStage.PH, 0) | r0.get(CrvStage.PH + 1, 0) << 8); return (v >> 8 if a26 & 1 else v) & 0xFF if n == 1 else v
+            if not w and (a26 & ~1) in CrvStage.PH:
+                v = ps.phase(ps._r16(a26 & ~1))
+                return (v >> 8 if a26 & 1 else v) & 0xFF if n == 1 else v
             if 0x3FEE000 <= a26 < 0x3FEE060:
                 r = fcan.access(a26, n, w, v)
                 if r is not None: return 0 if w else r
@@ -233,6 +273,9 @@ def mk(ee_path=None, verbose=True):
                 k = c._tz1poll = getattr(c, '_tz1poll', 0) + 1                     # while TZ1 runs: compare due on poll 125
                 if k == 125: c._regs[0x3FFF196] = c._regs.get(0x3FFF196, 0x47) | 0x80
             elif w and a26 == 0x3FFF6E0: c._tz1poll = 0
+            if w and a26 == 0x3FFF6E1 and n == 1 and v & 0x40:                   # timer CTL1 b6 = software trigger (EST):
+                return fn(a, n, w, v & ~0x40)                                        # starts the timer, always reads 0. Step 21
+                                                                                     # re-arms with 0x41; FUN_28B28 wants 1 (fault 0x70)
             if w and a26 == SubLink.DCHC1 and v & 1:                              # main starts a link transfer
                 r = fn(a, n, w, v); sub.exchange(); return r
             r = fn(a, n, w, v); dma.check(fn); return r
@@ -245,12 +288,17 @@ def mk(ee_path=None, verbose=True):
     if verbose: print('application entry 0x%X at step %d, no boot overrides' % (c.s.pc, c.s.steps))
     return c, ee
 
-def run(c, ms, chunks=20):
+def run(c, ms, chunks=20, feed=None):
     """run ms of emulated time, interrupts delivered every 1/chunks ms (1 ms chunks give a false task-overrun fault 0x2E,
-    not yet explained); returns (fault-log codes [(ms, code, lp)], stop or None, irq log)"""
+    not yet explained); feed = frame table (frames()) pushed into CanRx once per emulated ms, or a callable(c, ms) that
+    returns one; returns (fault-log codes [(ms, code, lp)], stop or None, irq log)"""
     faults, dl = [], []
     c.set_stops([FAULT_LOG, FATAL, WDT_WAIT])
-    for _ in range(ms * chunks):
+    rx = getattr(c, '_canrx', None) or CanRx(c) if feed is not None else None
+    for k in range(ms * chunks):
+        if rx is not None and k % chunks == 0:
+            t_ms = int(c.s.cycles // irq.MS); c._ms = t_ms
+            can_rx.tick(rx, t_ms, feed(c, t_ms) if callable(feed) else feed)
         irq.run(c, irq.MS // chunks, log=dl)
         if c.s.status != 1: continue
         t = c.s.cycles / irq.MS
@@ -263,7 +311,8 @@ if __name__ == '__main__':
     ms = int(sys.argv[1]) if len(sys.argv) > 1 else 1500
     ch = int(sys.argv[2]) if len(sys.argv) > 2 else 20
     c, ee = mk(os.environ.get('EE')); t0 = time.time()
-    faults, stop, dl = run(c, ms, ch)
+    feed = frames() if os.environ.get('RX', '1') == '1' else None       # RX=0: no CAN receive (timeouts)
+    faults, stop, dl = run(c, ms, ch, feed)
     print('emulated %.1f ms in %.0f s host; %s' % (c.s.cycles / irq.MS, time.time() - t0, stop or 'no fatal stop'))
     for t, code, lp in faults: print('  fault 0x%02X at %.1f ms (caller %05x)' % (code, t, lp))
     recent = collections.Counter(n for cy, n in dl if cy > c.s.cycles - irq.MS * 100)
